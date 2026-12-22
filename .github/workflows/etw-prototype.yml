@@ -1,0 +1,27 @@
+name: ETW prototype
+
+on:
+  push:
+    paths:
+      - prototypes/etw/**
+      - .github/workflows/etw-prototype.yml
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: prototypes/etw
+    steps:
+      - uses: actions/checkout@v4
+      # GitHub's Windows runners are administrators, so real ETW works here.
+      - run: cargo test --locked -- --include-ignored --nocapture
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trace-etw
+          path: prototypes/etw/target/release/trace-etw.exe
