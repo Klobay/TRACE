@@ -64,6 +64,14 @@ fn names_the_process_behind_each_change() {
         text
     });
 
+    let err_reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        stderr.read_to_string(&mut text).unwrap();
+        text
+    });
+    run("cmd", &["/c", "echo hi> warmup1.txt"], &watched);
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    run("cmd", &["/c", "echo hi> warmup2.txt"], &watched);
     // Every one of these processes is gone before its events are read.
     run("cmd", &["/c", "echo hi> from_cmd.txt"], &watched);
     run("cmd", &["/c", "echo more>> from_cmd.txt"], &watched);
@@ -76,8 +84,7 @@ fn names_the_process_behind_each_change() {
 
     tracer.stdin.take().unwrap().write_all(b"\n").unwrap();
     let output = reader.join().unwrap();
-    let mut ending = String::new();
-    stderr.read_to_string(&mut ending).unwrap();
+    let ending = err_reader.join().unwrap();
     assert!(tracer.wait().unwrap().success(), "{ending}");
     println!("{output}\n{ending}");
 

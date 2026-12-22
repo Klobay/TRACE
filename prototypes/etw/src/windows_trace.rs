@@ -30,7 +30,7 @@ const SESSION: &str = "trace-etw-prototype";
 
 /// Microsoft-Windows-Kernel-File, and the keywords that switch on its events.
 const KERNEL_FILE: &str = "edd08927-9cc4-4e65-b970-c2560fb5c289";
-const FILE_KEYWORDS: u64 = 0x20 // file I/O (close)
+const FILE_KEYWORDS: u64 = 0x10 | 0x20 // file I/O (close)
     | 0x80 // open
     | 0x200 // write
     | 0x400 // delete path
@@ -60,6 +60,7 @@ pub fn run(folder: &str) -> Result<(), String> {
     let files = Provider::by_guid(KERNEL_FILE)
         .any(FILE_KEYWORDS)
         .add_callback(move |record: &EventRecord, schemas: &SchemaLocator| {
+            debug_dump(record, schemas);
             let Some(event) = decode_file_event(record, schemas) else { return };
             let Some(change) = tracker.lock().unwrap().on(event) else { return };
             let pid = record.process_id();
@@ -313,4 +314,21 @@ fn local_time(timestamp: i64) -> String {
         return "??:??:??".to_string();
     }
     format!("{:02}:{:02}:{:02}", time.wHour, time.wMinute, time.wSecond)
+}
+
+fn debug_dump(record: &EventRecord, schemas: &SchemaLocator) {
+    let id = record.event_id();
+    if id == 15 { return; }
+    let Ok(schema) = schemas.event_schema(record) else { eprintln!("RAW noschema {id}"); return };
+    let p = Parser::create(record, &schema);
+    let path = p.try_parse::<String>("FileName").or_else(|_| p.try_parse::<String>("FilePath")).unwrap_or_default();
+    let ours = path.contains("attribution") && !path.contains("burst");
+    let info = matches!(id, 16..=19 | 26..=29) && !path.contains("burst");
+    if !ours && !info { return; }
+    let obj = p.try_parse::<Pointer>("FileObject").map(|x| *x).unwrap_or(0);
+    let opts = p.try_parse::<u32>("CreateOptions").unwrap_or(0);
+    let class = p.try_parse::<u32>("InfoClass").unwrap_or(0);
+    let extra = p.try_parse::<Pointer>("ExtraInformation").map(|x| *x).unwrap_or(0);
+    if id == 16 && record.process_id() == 4 { return; }
+    eprintln!("RAW {} id={id} v{} pid={} obj={obj:x} opts={opts:x} class={class} extra={extra:x} {path}", record.raw_timestamp(), record.version(), record.process_id());
 }
