@@ -30,12 +30,15 @@ const SESSION: &str = "trace-etw-prototype";
 
 /// Microsoft-Windows-Kernel-File, and the keywords that switch on its events.
 const KERNEL_FILE: &str = "edd08927-9cc4-4e65-b970-c2560fb5c289";
-const FILE_KEYWORDS: u64 = 0x10 | 0x20 // file I/O (close)
+const FILE_KEYWORDS: u64 = 0x20 // file I/O (cleanup, close)
     | 0x80 // open
     | 0x200 // write
     | 0x400 // delete path
     | 0x800 // rename path
     | 0x1000; // create new file
+
+/// CreateOptions flag: delete the file when this handle closes.
+const FILE_DELETE_ON_CLOSE: u32 = 0x1000;
 
 /// Microsoft-Windows-Kernel-Process, process start/stop only.
 const KERNEL_PROCESS: &str = "22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716";
@@ -57,11 +60,14 @@ pub fn run(folder: &str) -> Result<(), String> {
         .build();
 
     let file_names = names.clone();
+    let (own_event, own_events) = mpsc::channel();
     let files = Provider::by_guid(KERNEL_FILE)
         .any(FILE_KEYWORDS)
         .add_callback(move |record: &EventRecord, schemas: &SchemaLocator| {
-            debug_dump(record, schemas);
             let Some(event) = decode_file_event(record, schemas) else { return };
+            if record.process_id() == std::process::id() {
+                let _ = own_event.send(());
+            }
             let Some(change) = tracker.lock().unwrap().on(event) else { return };
             let pid = record.process_id();
             let name = file_names.lock().unwrap().get(pid);
@@ -86,6 +92,8 @@ pub fn run(folder: &str) -> Result<(), String> {
         .start_and_process()
         .map_err(explain_start_error)?;
 
+    wait_until_events_flow(&folder, &own_events)?;
+
     // After the session starts, so no process can slip between the two.
     names.lock().unwrap().add_running();
 
@@ -100,6 +108,18 @@ pub fn run(folder: &str) -> Result<(), String> {
         None => eprintln!("Stopped. Could not check whether events were dropped."),
     }
     trace.stop().map_err(|e| format!("could not stop the ETW session: {e:?}"))
+}
+
+/// Windows starts sending events some time after the session starts. Open the
+/// folder until we see ourselves do it, so "Watching" is never a false promise.
+fn wait_until_events_flow(folder: &str, own_events: &mpsc::Receiver<()>) -> Result<(), String> {
+    for _ in 0..60 {
+        let _ = std::fs::read_dir(folder);
+        if own_events.recv_timeout(Duration::from_millis(250)).is_ok() {
+            return Ok(());
+        }
+    }
+    Err("Windows sent no file events for 15 seconds, giving up".to_string())
 }
 
 fn explain_start_error(error: TraceError) -> String {
@@ -133,7 +153,7 @@ fn wait_for_stop() -> Result<(), String> {
 
 fn decode_file_event(record: &EventRecord, schemas: &SchemaLocator) -> Option<FileEvent> {
     let id = record.event_id();
-    if !matches!(id, 12 | 14 | 16 | 26 | 27 | 30) {
+    if !matches!(id, 12..=14 | 16 | 26 | 27 | 30) {
         return None;
     }
     let schema = schemas.event_schema(record).ok()?;
@@ -141,7 +161,12 @@ fn decode_file_event(record: &EventRecord, schemas: &SchemaLocator) -> Option<Fi
     let object = *parser.try_parse::<Pointer>("FileObject").ok()?;
     let text = |field: &str| parser.try_parse::<String>(field).ok();
     Some(match id {
-        12 => FileEvent::Open { object, path: text("FileName")? },
+        12 => FileEvent::Open {
+            object,
+            path: text("FileName")?,
+            delete_on_close: parser.try_parse::<u32>("CreateOptions").ok()? & FILE_DELETE_ON_CLOSE != 0,
+        },
+        13 => FileEvent::Cleanup { object },
         14 => FileEvent::Close { object },
         16 => FileEvent::Write { object },
         26 => FileEvent::Delete { object, path: text("FilePath")? },
@@ -314,21 +339,4 @@ fn local_time(timestamp: i64) -> String {
         return "??:??:??".to_string();
     }
     format!("{:02}:{:02}:{:02}", time.wHour, time.wMinute, time.wSecond)
-}
-
-fn debug_dump(record: &EventRecord, schemas: &SchemaLocator) {
-    let id = record.event_id();
-    if id == 15 { return; }
-    let Ok(schema) = schemas.event_schema(record) else { eprintln!("RAW noschema {id}"); return };
-    let p = Parser::create(record, &schema);
-    let path = p.try_parse::<String>("FileName").or_else(|_| p.try_parse::<String>("FilePath")).unwrap_or_default();
-    let ours = path.contains("attribution") && !path.contains("burst");
-    let info = matches!(id, 16..=19 | 26..=29) && !path.contains("burst");
-    if !ours && !info { return; }
-    let obj = p.try_parse::<Pointer>("FileObject").map(|x| *x).unwrap_or(0);
-    let opts = p.try_parse::<u32>("CreateOptions").unwrap_or(0);
-    let class = p.try_parse::<u32>("InfoClass").unwrap_or(0);
-    let extra = p.try_parse::<Pointer>("ExtraInformation").map(|x| *x).unwrap_or(0);
-    if id == 16 && record.process_id() == 4 { return; }
-    eprintln!("RAW {} id={id} v{} pid={} obj={obj:x} opts={opts:x} class={class} extra={extra:x} {path}", record.raw_timestamp(), record.version(), record.process_id());
 }
